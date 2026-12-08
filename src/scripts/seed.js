@@ -18,7 +18,7 @@ const mongoose = require('mongoose');
 const { sequelize, User } = require('../models/mysql');
 const Product = require('../models/mongo/Product');
 const Review = require('../models/mongo/Review');
-const { connectMySQL } = require('../config/database');
+const { connectMySQL, connectMongoDB, closeMySQL, closeMongoDB } = require('../config/database');
 const { logger } = require('../core/logger');
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -212,39 +212,52 @@ async function seed() {
   await connectMySQL();
   console.log('✅  MySQL connected');
 
-  await mongoose.connect(process.env.MONGO_URI);
+  await connectMongoDB();
   console.log('✅  MongoDB connected');
 
-  // ── Idempotency: clear previous seed data ────────────────────
-  // Identify seeded users by email pattern and delete them + their tokens
+  // ── Idempotency: clear previous seed data & insert users in a single transaction ──
   const seedEmails = SEED_USERS.map(u => u.email);
+  const hashedUsers = await Promise.all(
+    SEED_USERS.map(async (u) => ({
+      name: u.name,
+      email: u.email,
+      password_hash: await bcrypt.hash(u.password, 12),
+      role: u.role
+    }))
+  );
 
-  console.log('\n🗑   Clearing previous seed data...');
+  console.log('\n🗑   Clearing previous MySQL seed data & seeding users atomically...');
+  const createdUsers = [];
+  const tx = await sequelize.transaction();
+  try {
+    await sequelize.query('SET FOREIGN_KEY_CHECKS = 0', { transaction: tx });
+    const deletedUsers = await User.destroy({
+      where: { email: { [Op.in]: seedEmails } },
+      force: true,
+      transaction: tx
+    });
+    await sequelize.query('SET FOREIGN_KEY_CHECKS = 1', { transaction: tx });
+    console.log(`    Removed ${deletedUsers} MySQL user(s)`);
 
-  // MySQL users (cascade deletes refresh tokens via FK)
-  await sequelize.query('SET FOREIGN_KEY_CHECKS = 0');
-  const deletedUsers = await User.destroy({ where: { email: { [Op.in]: seedEmails } }, force: true });
-  await sequelize.query('SET FOREIGN_KEY_CHECKS = 1');
-  console.log(`    Removed ${deletedUsers} MySQL user(s)`);
+    console.log('\n👤  Seeding users...');
+    for (const u of hashedUsers) {
+      const user = await User.create(u, { transaction: tx });
+      createdUsers.push(user);
+      console.log(`    ✓ ${u.role.padEnd(8)} ${u.email}`);
+    }
+
+    await tx.commit();
+  } catch (err) {
+    if (!tx.finished) {
+      await tx.rollback();
+    }
+    throw err;
+  }
 
   // MongoDB products & reviews — delete by seeded product names
   const seedNames = SEED_PRODUCTS.map(p => p.name);
   const deletedProducts = await Product.deleteMany({ name: { $in: seedNames } });
   console.log(`    Removed ${deletedProducts.deletedCount} product(s)`);
-
-  // Reviews belonging to deleted products (clean up by userId via seeded users)
-  // We'll clean up after inserting new users to get their IDs
-
-  // ── Seed MySQL users ─────────────────────────────────────────
-  console.log('\n👤  Seeding users...');
-  const createdUsers = [];
-
-  for (const u of SEED_USERS) {
-    const password_hash = await bcrypt.hash(u.password, 12);
-    const user = await User.create({ name: u.name, email: u.email, password_hash, role: u.role });
-    createdUsers.push(user);
-    console.log(`    ✓ ${u.role.padEnd(8)} ${u.email}`);
-  }
 
   const adminUser = createdUsers[0];
   const alice = createdUsers[1];
@@ -327,7 +340,7 @@ seed()
     process.exit(1);
   })
   .finally(async () => {
-    await sequelize.close();
-    await mongoose.connection.close();
+    await closeMySQL();
+    await closeMongoDB();
     process.exit(0);
   });

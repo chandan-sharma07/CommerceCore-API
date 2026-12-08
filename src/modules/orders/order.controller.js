@@ -1,5 +1,6 @@
 const orderService = require('./order.service');
 const { sendSuccess } = require('../../core/responseHandler');
+const AppError = require('../../core/AppError');
 
 /**
  * Place a new order (authenticated user).
@@ -7,7 +8,16 @@ const { sendSuccess } = require('../../core/responseHandler');
  */
 const placeOrder = async (req, res, next) => {
   try {
-    const idempotencyKey = req.headers['idempotency-key'] || null;
+    const rawKey = req.headers['idempotency-key'];
+    let idempotencyKey = null;
+
+    if (rawKey !== undefined) {
+      if (typeof rawKey !== 'string' || rawKey.trim().length === 0 || rawKey.trim().length > 255) {
+        throw new AppError('Idempotency-Key header must be a non-empty string up to 255 characters', 400, 'VALIDATION_ERROR');
+      }
+      idempotencyKey = rawKey.trim();
+    }
+
     const { order, created } = await orderService.placeOrder(req.user.id, req.body.items, idempotencyKey);
     sendSuccess(res, { data: order, statusCode: created ? 201 : 200 });
   } catch (err) {

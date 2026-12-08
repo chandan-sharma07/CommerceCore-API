@@ -91,7 +91,7 @@ const create = async (data) => {
  * @returns {Promise<Object>} Product document
  */
 const getById = async (id) => {
-  const product = await Product.findById(id);
+  const product = await Product.findById(id).lean();
   if (!product) {
     throw new AppError('Product not found', 404, 'NOT_FOUND');
   }
@@ -147,7 +147,7 @@ const list = async ({ page = 1, limit = 10, category, minPrice, maxPrice, sort, 
   const skip = (page - 1) * limit;
 
   const [products, total] = await Promise.all([
-    Product.find(filter).sort(sortObj).skip(skip).limit(limit),
+    Product.find(filter).sort(sortObj).skip(skip).limit(limit).lean(),
     Product.countDocuments(filter)
   ]);
 

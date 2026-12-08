@@ -1,10 +1,11 @@
 const config = require('./config');
 const { logger } = require('./core/logger');
-const { connectMySQL, connectMongoDB } = require('./config/database');
+const { connectMySQL, connectMongoDB, closeMySQL, closeMongoDB } = require('./config/database');
 const { connectRedis, redisClient } = require('./config/redis');
 const app = require('./app');
 
 let server;
+let isShuttingDown = false;
 
 async function startServer() {
   try {
@@ -26,33 +27,34 @@ async function startServer() {
 // all DB/cache connections before exiting. Force-kills after 10s if
 // something hangs.
 const shutdown = async (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
   logger.info(`${signal} received. Starting graceful shutdown...`);
 
-  // Stop accepting new HTTP connections
+  // Stop accepting new HTTP connections and wait for active requests to drain
   if (server) {
-    server.close(() => logger.info('HTTP server closed'));
+    await new Promise((resolve) => {
+      server.close((err) => {
+        if (err) {
+          logger.error('Error closing HTTP server:', err.message);
+        } else {
+          logger.info('HTTP server closed');
+        }
+        resolve();
+      });
+    });
   }
 
-  // Close all data connections
-  try {
-    const { sequelize } = require('./config/database');
-    await sequelize.close();
-    logger.info('MySQL connection closed');
-  } catch (err) {
-    logger.error('Error closing MySQL:', err.message);
-  }
+  // Close all data connections after HTTP requests have drained
+  await closeMySQL();
+  await closeMongoDB();
 
   try {
-    const mongoose = require('mongoose');
-    await mongoose.connection.close();
-    logger.info('MongoDB connection closed');
-  } catch (err) {
-    logger.error('Error closing MongoDB:', err.message);
-  }
-
-  try {
-    await redisClient.quit();
-    logger.info('Redis connection closed');
+    if (redisClient.status !== 'end') {
+      await redisClient.quit();
+      logger.info('Redis connection closed');
+    }
   } catch (err) {
     logger.error('Error closing Redis:', err.message);
   }

@@ -1,10 +1,11 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const { Op } = require('sequelize');
 const config = require('../../config');
 const AppError = require('../../core/AppError');
 const { logger } = require('../../core/logger');
-const { User, RefreshToken } = require('../../models/mysql');
+const { sequelize, User, RefreshToken } = require('../../models/mysql');
 
 /**
  * Hash a token
@@ -53,26 +54,49 @@ const parseExpiry = (str) => {
  * Register a new user
  */
 const register = async ({ name, email, password }) => {
-  const existing = await User.findOne({ where: { email } });
+  const existing = await User.findOne({
+    where: { email },
+    attributes: ['id']
+  });
   if (existing) {
     throw new AppError('Email already registered', 409, 'DUPLICATE_EMAIL');
   }
 
+  // Hash outside the DB transaction so bcrypt CPU work never holds a connection open
   const password_hash = await bcrypt.hash(password, 12);
-  const user = await User.create({ name, email, password_hash });
-
-  const accessToken = generateAccessToken(user);
+  const accessTokenExpiryMs = parseExpiry(config.jwt.refreshExpiry);
+  const expiresAt = new Date(Date.now() + accessTokenExpiryMs);
   const refreshToken = generateRefreshToken();
   const tokenHash = hashToken(refreshToken);
-  
-  const expiryMs = parseExpiry(config.jwt.refreshExpiry);
-  const expiresAt = new Date(Date.now() + expiryMs);
 
-  await RefreshToken.create({
-    user_id: user.id,
-    token_hash: tokenHash,
-    expires_at: expiresAt
-  });
+  const transaction = await sequelize.transaction();
+  let user;
+
+  try {
+    user = await User.create({ name, email, password_hash }, { transaction });
+
+    await RefreshToken.create({
+      user_id: user.id,
+      token_hash: tokenHash,
+      expires_at: expiresAt
+    }, { transaction });
+
+    await transaction.commit();
+  } catch (err) {
+    if (transaction && !transaction.finished) {
+      try {
+        await transaction.rollback();
+      } catch (rollbackErr) {
+        logger.error('Register transaction rollback failed', { error: rollbackErr.message });
+      }
+    }
+    if (err.name === 'SequelizeUniqueConstraintError') {
+      throw new AppError('Email already registered', 409, 'DUPLICATE_EMAIL');
+    }
+    throw err;
+  }
+
+  const accessToken = generateAccessToken(user);
 
   logger.info(`User registered: ${email}`);
 
@@ -87,7 +111,10 @@ const register = async ({ name, email, password }) => {
  * Login a user
  */
 const login = async ({ email, password }) => {
-  const user = await User.findOne({ where: { email } });
+  const user = await User.findOne({
+    where: { email },
+    attributes: ['id', 'name', 'email', 'password_hash', 'role']
+  });
   if (!user) {
     throw new AppError('Invalid credentials', 401, 'INVALID_CREDENTIALS');
   }
@@ -121,54 +148,113 @@ const login = async ({ email, password }) => {
 };
 
 /**
- * Refresh tokens
+ * Refresh tokens with MySQL transaction and row-level locking (SELECT ... FOR UPDATE)
+ * so each refresh token can only be consumed once even under concurrent requests.
  */
 const refreshToken = async (oldRefreshToken) => {
-  const tokenHash = hashToken(oldRefreshToken);
-  
-  const tokenRecord = await RefreshToken.findOne({ where: { token_hash: tokenHash } });
-  if (!tokenRecord) {
+  if (!oldRefreshToken || typeof oldRefreshToken !== 'string') {
     throw new AppError('Invalid refresh token', 401, 'INVALID_REFRESH_TOKEN');
   }
 
-  if (tokenRecord.expires_at < new Date()) {
-    await tokenRecord.destroy();
-    throw new AppError('Refresh token expired', 401, 'REFRESH_TOKEN_EXPIRED');
+  const tokenHash = hashToken(oldRefreshToken);
+  const transaction = await sequelize.transaction();
+
+  try {
+    const tokenRecord = await RefreshToken.findOne({
+      where: { token_hash: tokenHash },
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
+
+    if (!tokenRecord) {
+      throw new AppError('Invalid refresh token', 401, 'INVALID_REFRESH_TOKEN');
+    }
+
+    if (tokenRecord.used_at) {
+      throw new AppError('Refresh token has already been used', 401, 'REFRESH_TOKEN_USED');
+    }
+
+    if (tokenRecord.revoked_at) {
+      throw new AppError('Refresh token has been revoked', 401, 'REFRESH_TOKEN_REVOKED');
+    }
+
+    const now = new Date();
+    if (tokenRecord.expires_at <= now) {
+      throw new AppError('Refresh token expired', 401, 'REFRESH_TOKEN_EXPIRED');
+    }
+
+    const user = await User.findByPk(tokenRecord.user_id, {
+      attributes: ['id', 'email', 'role'],
+      transaction
+    });
+    if (!user) {
+      throw new AppError('User not found', 401, 'INVALID_REFRESH_TOKEN');
+    }
+
+    // Conditionally consume the old token before issuing any replacement token
+    const [affectedRows] = await RefreshToken.update(
+      { used_at: now },
+      {
+        where: {
+          id: tokenRecord.id,
+          used_at: null,
+          revoked_at: null,
+          expires_at: { [Op.gt]: now }
+        },
+        transaction
+      }
+    );
+
+    if (affectedRows !== 1) {
+      throw new AppError('Refresh token has already been used', 401, 'REFRESH_TOKEN_USED');
+    }
+
+    const newAccessToken = generateAccessToken(user);
+    const newRefreshToken = generateRefreshToken();
+    const newTokenHash = hashToken(newRefreshToken);
+
+    const expiryMs = parseExpiry(config.jwt.refreshExpiry);
+    const expiresAt = new Date(Date.now() + expiryMs);
+
+    await RefreshToken.create({
+      user_id: user.id,
+      token_hash: newTokenHash,
+      expires_at: expiresAt
+    }, { transaction });
+
+    await transaction.commit();
+
+    logger.info(`Refresh token rotated for user ${user.id}`);
+
+    return {
+      accessToken: newAccessToken,
+      refreshToken: newRefreshToken
+    };
+  } catch (err) {
+    if (transaction && !transaction.finished) {
+      try {
+        await transaction.rollback();
+      } catch (rollbackErr) {
+        logger.error('Refresh token transaction rollback failed', { error: rollbackErr.message });
+      }
+    }
+    throw err;
   }
-
-  const user = await User.findByPk(tokenRecord.user_id);
-  if (!user) {
-    throw new AppError('User not found', 401, 'INVALID_REFRESH_TOKEN');
-  }
-
-  // Rotate token: delete old one
-  await tokenRecord.destroy();
-
-  const newAccessToken = generateAccessToken(user);
-  const newRefreshToken = generateRefreshToken();
-  const newTokenHash = hashToken(newRefreshToken);
-  
-  const expiryMs = parseExpiry(config.jwt.refreshExpiry);
-  const expiresAt = new Date(Date.now() + expiryMs);
-
-  await RefreshToken.create({
-    user_id: user.id,
-    token_hash: newTokenHash,
-    expires_at: expiresAt
-  });
-
-  return {
-    accessToken: newAccessToken,
-    refreshToken: newRefreshToken
-  };
 };
 
 /**
- * Logout a user
+ * Logout a user by revoking the supplied refresh token (idempotent).
  */
 const logout = async (token) => {
+  if (!token || typeof token !== 'string') {
+    return true;
+  }
+
   const tokenHash = hashToken(token);
-  await RefreshToken.destroy({ where: { token_hash: tokenHash } });
+  await RefreshToken.update(
+    { revoked_at: new Date() },
+    { where: { token_hash: tokenHash, revoked_at: null } }
+  );
   logger.info('User logged out');
   return true;
 };

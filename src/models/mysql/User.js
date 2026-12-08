@@ -8,8 +8,8 @@ const { DataTypes } = require('sequelize');
 module.exports = (sequelize) => {
   return sequelize.define('User', {
     id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
-    name: { type: DataTypes.STRING(100), allowNull: false },
-    email: { type: DataTypes.STRING(255), allowNull: false, unique: true },
+    name: { type: DataTypes.STRING(100), allowNull: false, validate: { notEmpty: true } },
+    email: { type: DataTypes.STRING(255), allowNull: false, validate: { notEmpty: true, isEmail: true } },
     password_hash: { type: DataTypes.STRING(255), allowNull: false },
     role: { type: DataTypes.ENUM('customer', 'admin'), defaultValue: 'customer', allowNull: false }
   }, {
@@ -17,6 +17,13 @@ module.exports = (sequelize) => {
     timestamps: true,
     underscored: true,
     createdAt: 'created_at',
-    updatedAt: 'updated_at'
+    updatedAt: 'updated_at',
+    indexes: [
+      {
+        name: 'users_email_unique',
+        unique: true,
+        fields: ['email']
+      }
+    ]
   });
 };

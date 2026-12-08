@@ -10,35 +10,180 @@ const request = require('supertest');
 const app = require('../../src/app');
 const Product = require('../../src/models/mongo/Product');
 const Review = require('../../src/models/mongo/Review');
+const { Order, OrderItem } = require('../../src/models/mysql');
 const { makeAdmin, makeUser, makeProduct } = require('../helpers/factories');
+
+const seedOrderWithStatus = async (userId, productId, status) => {
+  const order = await Order.create({
+    user_id: userId,
+    status,
+    total_amount: 99.99
+  });
+  await OrderItem.create({
+    order_id: order.id,
+    product_id: String(productId),
+    quantity: 1,
+    price_at_purchase: 99.99
+  });
+  return order;
+};
 
 describe('Reviews Module', () => {
   let user1Token, user2Token;
+  let user1Id, user2Id;
   let adminToken;
   let productId;
 
-  beforeAll(async () => {
+  // Recreate users + product before every test because setup.js truncates MySQL tables afterEach
+  beforeEach(async () => {
+    await Review.deleteMany({});
+    await Product.deleteMany({});
+
     const admin = await makeAdmin(app);
     adminToken = admin.token;
 
     const user1 = await makeUser(app);
     user1Token = user1.token;
+    user1Id = user1.id;
 
     const user2 = await makeUser(app);
     user2Token = user2.token;
-  });
+    user2Id = user2.id;
 
-  // Each test gets a fresh product + empty reviews
-  beforeEach(async () => {
-    await Review.deleteMany({});
-    await Product.deleteMany({});
     const product = await makeProduct(app, adminToken, { stock: 10, price: 99.99 });
     productId = product._id;
+  });
+
+  // ── Purchase Verification ───────────────────────────────────
+
+  describe('Purchase Verification (POST /api/v1/reviews)', () => {
+    it('should permit review when customer purchased the product via paid order', async () => {
+      const orderRes = await request(app)
+        .post('/api/v1/orders')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ items: [{ productId, quantity: 1 }] });
+      expect(orderRes.status).toBe(201);
+
+      const payRes = await request(app)
+        .post(`/api/v1/orders/${orderRes.body.data.id}/pay`)
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ status: 'success' });
+      expect(payRes.status).toBe(200);
+      expect(payRes.body.data.status).toBe('paid');
+
+      const res = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 5, comment: 'Verified purchase review' });
+
+      expect(res.status).toBe(201);
+      expect(res.body.data.user_id).toBe(user1Id);
+    });
+
+    it('should permit review when customer has a delivered order for the product', async () => {
+      await seedOrderWithStatus(user1Id, productId, 'delivered');
+
+      const res = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 4, comment: 'Arrived in great condition' });
+
+      expect(res.status).toBe(201);
+    });
+
+    it('should reject with 403 when customer has never purchased the product', async () => {
+      const res = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 5, comment: 'Never bought this' });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('PURCHASE_REQUIRED');
+    });
+
+    it('should reject with 403 when order belongs to another customer', async () => {
+      await seedOrderWithStatus(user2Id, productId, 'paid');
+
+      const res = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 5, comment: 'Not my order' });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('PURCHASE_REQUIRED');
+    });
+
+    it('should ignore client-provided user_id and enforce authenticated user purchase', async () => {
+      await seedOrderWithStatus(user2Id, productId, 'paid');
+
+      const res = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({
+          product_id: productId,
+          user_id: user2Id,
+          rating: 5,
+          comment: 'Trying to spoof purchaser user_id'
+        });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('PURCHASE_REQUIRED');
+    });
+
+    it.each(['pending', 'failed', 'cancelled', 'stock_sync_failed'])(
+      'should reject with 403 when order containing product has ineligible status "%s"',
+      async (ineligibleStatus) => {
+        await seedOrderWithStatus(user1Id, productId, ineligibleStatus);
+
+        const res = await request(app)
+          .post('/api/v1/reviews')
+          .set('Authorization', `Bearer ${user1Token}`)
+          .send({ product_id: productId, rating: 3, comment: `Order is ${ineligibleStatus}` });
+
+        expect(res.status).toBe(403);
+        expect(res.body.error.code).toBe('PURCHASE_REQUIRED');
+      }
+    );
+
+    it('should reject with 403 when customer purchased a different product only', async () => {
+      const otherProduct = await makeProduct(app, adminToken, { name: 'Other Product', stock: 5, price: 20 });
+      await seedOrderWithStatus(user1Id, otherProduct._id, 'paid');
+
+      const res = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 5, comment: 'Wrong product' });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('PURCHASE_REQUIRED');
+    });
+
+    it('should still prevent duplicate reviews even across multiple eligible purchases', async () => {
+      await seedOrderWithStatus(user1Id, productId, 'paid');
+      await seedOrderWithStatus(user1Id, productId, 'delivered');
+
+      const first = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 5, comment: 'First review' });
+      expect(first.status).toBe(201);
+
+      const second = await request(app)
+        .post('/api/v1/reviews')
+        .set('Authorization', `Bearer ${user1Token}`)
+        .send({ product_id: productId, rating: 4, comment: 'Second review' });
+      expect(second.status).toBe(409);
+      expect(second.body.error.code).toBe('DUPLICATE_REVIEW');
+    });
   });
 
   // ── Add Review ──────────────────────────────────────────────
 
   describe('POST /api/v1/reviews', () => {
+    beforeEach(async () => {
+      await seedOrderWithStatus(user1Id, productId, 'paid');
+      await seedOrderWithStatus(user2Id, productId, 'paid');
+    });
     it('should create a review successfully', async () => {
       const res = await request(app)
         .post('/api/v1/reviews')
@@ -128,6 +273,9 @@ describe('Reviews Module', () => {
 
   describe('GET /api/v1/reviews/product/:productId', () => {
     it('should return paginated reviews for a product', async () => {
+      await seedOrderWithStatus(user1Id, productId, 'paid');
+      await seedOrderWithStatus(user2Id, productId, 'paid');
+
       await request(app)
         .post('/api/v1/reviews')
         .set('Authorization', `Bearer ${user1Token}`)
@@ -156,6 +304,9 @@ describe('Reviews Module', () => {
     let reviewId;
 
     beforeEach(async () => {
+      await seedOrderWithStatus(user1Id, productId, 'paid');
+      await seedOrderWithStatus(user2Id, productId, 'paid');
+
       const res = await request(app)
         .post('/api/v1/reviews')
         .set('Authorization', `Bearer ${user1Token}`)
@@ -212,6 +363,8 @@ describe('Reviews Module', () => {
     let reviewId;
 
     beforeEach(async () => {
+      await seedOrderWithStatus(user1Id, productId, 'paid');
+
       const res = await request(app)
         .post('/api/v1/reviews')
         .set('Authorization', `Bearer ${user1Token}`)

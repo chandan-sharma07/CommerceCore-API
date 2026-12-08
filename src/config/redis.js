@@ -4,6 +4,7 @@ const { logger } = require('../core/logger');
 
 const redisClient = new Redis(config.redis.url, {
   maxRetriesPerRequest: 3,
+  connectTimeout: 10000,
   lazyConnect: true
 });
 

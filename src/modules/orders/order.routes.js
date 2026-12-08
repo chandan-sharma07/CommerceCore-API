@@ -264,7 +264,11 @@ router.get(
  * @swagger
  * /orders/{id}/pay:
  *   post:
- *     summary: Confirm payment for an order (mock payment endpoint)
+ *     summary: Confirm payment for an order (development/demo mock payment simulator only)
+ *     description: >
+ *       Development/test mock payment endpoint. Disabled in production or when
+ *       ALLOW_MOCK_PAYMENTS is not enabled — client-provided payment status is never
+ *       trusted as proof of real payment.
  *     tags: [Orders]
  *     security:
  *       - bearerAuth: []
